@@ -8,6 +8,7 @@ CONFIG=${CONFIG:-/config}
 GATEWAY=${GATEWAY:-https://route.lgthinq.com:46030/v1/service/application/gateway-uri}
 WAIT=${WAIT:-10}
 STORE=$CONFIG/.storage/core.config_entries
+REGISTRY=$CONFIG/.storage/core.device_registry
 # Public constants of the ThinQ app, the same as in smartthinq_sensors
 SECRET=c053c2a6ddeb7ad97cb0eed0dcb31cf8
 APPKEY=LGAO221A02
@@ -23,7 +24,9 @@ stop() {
 for tool in curl jq sha1sum base64; do
     command -v $tool >/dev/null || stop "Programm $tool fehlt"
 done
-[ -r "$STORE" ] || stop "$STORE ist nicht lesbar"
+for file in "$STORE" "$REGISTRY"; do
+    [ -r "$file" ] || stop "$file ist nicht lesbar"
+done
 
 umask 077
 T=$(mktemp -d)
@@ -185,18 +188,25 @@ x-emp-token: $ACCESS
 x-user-no: $USERNO
 EOF
 
-# The water heater (device type 406)
+# The water heater (device type 406) that is online and enabled in Home Assistant.
+# An older device of the same account must never be addressed.
+jq '[.data.devices[] | select(.disabled_by == null) | .identifiers[]
+    | select(.[0] == "smartthinq_sensors") | .[1]]' "$REGISTRY" >"$T/enabled"
 api "$THINQ/service/application/dashboard" || stop "Geräteliste nicht lesbar ($CODE)"
-DEVICES=$(jq -r '.result.item | if type == "array" then .[] else . end | select(.deviceType == 406) | .deviceId' "$T/out")
+DEVICES=$(jq -r --slurpfile enabled "$T/enabled" '.result.item
+    | if type == "array" then .[] else . end
+    | select(.deviceType == 406 and .online == true)
+    | .deviceId | select(. as $id | $enabled[0] | index([$id]))' "$T/out")
 # shellcheck disable=SC2086
 set -- $DEVICES
-[ $# -eq 1 ] || stop "$# Warmwassergeräte gefunden, erwartet war 1"
+[ $# -eq 1 ] || stop "$# passende Warmwassergeräte gefunden, erwartet war 1"
 DEVICE=$1
 
 counter
 START=$NOW
 BEFORE=$NOW
 echo "Zähler vorher: $BEFORE von $MAX"
+[ "$MAX" -eq 4320 ] && [ "$BEFORE" -gt 4200 ] || stop "Der Zählerstand passt nicht zur WH27"
 [ "$BEFORE" -lt "$MAX" ] || stop "Der Zähler steht schon auf voll, ein Test wäre nicht erkennbar"
 
 # On the WH27 useTime counts down, so the full time is tried first
