@@ -6,7 +6,7 @@ set -eu
 
 CONFIG=${CONFIG:-/config}
 GATEWAY=${GATEWAY:-https://route.lgthinq.com:46030/v1/service/application/gateway-uri}
-WAIT=${WAIT:-10}
+WAIT=${WAIT:-25}
 STORE=$CONFIG/.storage/core.config_entries
 REGISTRY=$CONFIG/.storage/core.device_registry
 # Public constants of the ThinQ app, the same as in smartthinq_sensors
@@ -83,6 +83,10 @@ api() {
         curl -sS -m 30 -H @"$T/h" -o "$T/out" "$1" || return 1
     fi
     CODE=$(jq -r '.resultCode // "ohne Code"' "$T/out" 2>/dev/null) || CODE=unlesbar
+    # LG refuses unofficial clients with these codes: do not insist
+    case $CODE in
+    9006 | 9012) stop "LG lehnt den Zugriff ab ($CODE)" ;;
+    esac
     [ "$CODE" = 0000 ]
 }
 
@@ -93,6 +97,8 @@ counter() {
     api "$THINQ/service/devices/$DEVICE" || stop "Status nicht lesbar ($CODE)"
     NOW=$(jq -r '.result.snapshot["airState.filterMngStates.useTime"] // empty | floor' "$T/out")
     MAX=$(jq -r '.result.snapshot["airState.filterMngStates.maxTime"] // empty | floor' "$T/out")
+    TYPE=$(jq -r '.result.snapshot.static.deviceType // empty' "$T/out")
+    ONLINE=$(jq -r '.result.snapshot.online // empty' "$T/out")
     [ -n "$NOW" ] && [ -n "$MAX" ] || stop "Kein Filterzähler im Status"
 }
 
@@ -111,7 +117,7 @@ try() {
     api "$THINQ/service/devices/$DEVICE/control-sync" "$BODY" || true
     echo "Reset mit Wert $1: LG antwortet $CODE"
     n=0
-    while [ $n -lt 4 ]; do
+    while [ $n -lt 3 ]; do
         sleep "$WAIT"
         counter
         ! changed || break
@@ -123,9 +129,18 @@ try() {
 TOKEN=$(entry token)
 REGION=$(entry region)
 LANGUAGE=$(entry language)
-CLIENT=$(entry client_id)
 [ -n "$TOKEN" ] && [ -n "$REGION" ] && [ -n "$LANGUAGE" ] || stop "Keine LG-Anmeldung gefunden"
-[ -n "$CLIENT" ] || CLIENT=c713ea8e50f657534ff8b9d373dfebfc2ed70b88285c26b8ade49868c0b164d9
+# An own client ID, so that the one of Home Assistant is not used here
+CLIENT=$(cat /proc/sys/kernel/random/uuid /proc/sys/kernel/random/uuid | tr -d '\n-')
+
+# The enabled LG device in Home Assistant. The replaced one stays in the LG
+# account, it is disabled in Home Assistant and must never be addressed.
+DEVICES=$(jq -r '.data.devices[] | select(.disabled_by == null) | .identifiers[]
+    | select(.[0] == "smartthinq_sensors") | .[1]' "$REGISTRY")
+# shellcheck disable=SC2086
+set -- $DEVICES
+[ $# -eq 1 ] || stop "$# aktive LG-Geräte in Home Assistant, erwartet war 1"
+DEVICE=$1
 
 cat >"$T/headers" <<EOF
 Accept: application/json
@@ -188,21 +203,13 @@ x-emp-token: $ACCESS
 x-user-no: $USERNO
 EOF
 
-# The water heater (device type 406) that is online and enabled in Home Assistant.
-# An older device of the same account must never be addressed.
-jq '[.data.devices[] | select(.disabled_by == null) | .identifiers[]
-    | select(.[0] == "smartthinq_sensors") | .[1]]' "$REGISTRY" >"$T/enabled"
-api "$THINQ/service/application/dashboard" || stop "Geräteliste nicht lesbar ($CODE)"
-DEVICES=$(jq -r --slurpfile enabled "$T/enabled" '.result.item
-    | if type == "array" then .[] else . end
-    | select(.deviceType == 406 and .online == true)
-    | .deviceId | select(. as $id | $enabled[0] | index([$id]))' "$T/out")
-# shellcheck disable=SC2086
-set -- $DEVICES
-[ $# -eq 1 ] || stop "$# passende Warmwassergeräte gefunden, erwartet war 1"
-DEVICE=$1
+# LG expects a registered client ID (see upstream pull request 1047)
+api "$THINQ/service/users/client" \
+    "$(jq -nc --arg c "$REGION" --arg l "$LANGUAGE" '{type: "NUTS", countryCode: $c, langCode: $l}')" ||
+    stop "LG registriert den Test nicht ($CODE)"
 
 counter
+[ "$TYPE" = 406 ] && [ "$ONLINE" = true ] || stop "Das Gerät ist kein laufendes Warmwassergerät"
 START=$NOW
 BEFORE=$NOW
 echo "Zähler vorher: $BEFORE von $MAX"
